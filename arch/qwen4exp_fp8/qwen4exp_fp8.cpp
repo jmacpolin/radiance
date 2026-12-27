@@ -1969,6 +1969,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
      * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        /* The AR shadow windows (op_pf_in, the mixer and FFN connection matrices) were
+         * tuned on one device, where the reads hide in the all-reduce's idle memory. On a
+         * TP group the same windows ride the collectives, and under a power cap there is
+         * no headroom left to hide them: 4x V620 at tp 4 and 180 W, single-stream decode
+         * drops 205.7 -> 171.6 tokens/s with them (BetterBench 26.12.2.2, 16 requests at
+         * concurrency 1; level 8 flat, 411.7 -> 400.6). One device only; the verify
+         * windows (the _s/_v variants) keep their budgets at any world size. */
+        const bool ar_shadow = g.world == 1;
         for (size_t li = 0; li < m.layers.size(); ++li) {
             Layer& lay = m.layers[li];
             if (lay.full) {
@@ -1980,7 +1988,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                    kPrefetchBlocksVerify);
                 lay.attn.pf_o_s_rows = kVerifyRows;
                 lay.attn.pf_o_v_rows = kVerifyLongRows;
-                if (li > 0 && lay.attn.qg.w)
+                if (ar_shadow && li > 0 && lay.attn.qg.w)
                     lay.op_pf_in = decl_prefetch(b, lay.attn.qg.w, (int64_t)8 << 20,
                                                  kPrefetchBlocksTriple);
                 continue;
@@ -1995,7 +2003,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   kPrefetchBlocksVerify);
             lay.gdn.pf_out_s_rows = kVerifyRows;
             lay.gdn.pf_out_v_rows = kVerifyLongRows;
-            if (li > 0 && lay.gdn.in.w)
+            if (ar_shadow && li > 0 && lay.gdn.in.w)
                 lay.op_pf_in = decl_prefetch(b, lay.gdn.in.w, (int64_t)8 << 20,
                                              kPrefetchBlocksTriple);
         }
@@ -2009,23 +2017,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                kPrefetchBlocksVerifyRouter);
         }
         /* Connection matrices read beside the mixer and FFN all-reduces: 3 x 11 = 33 blocks
-         * per AR window at T = 1 (strictly below 36 WGPs on gfx1030). */
-        for (size_t li = 1; li < m.layers.size(); ++li)
+         * per AR window at T = 1 (strictly below 36 WGPs on gfx1030). One device, per the
+         * note above: at a TP group these are the windows the decode all-reduces pay for. */
+        if (ar_shadow) {
+          for (size_t li = 1; li < m.layers.size(); ++li)
             m.layers[li].hc_mix.op_pf_down = decl_prefetch(b, m.layers[li].hc_mix.w_down,
                                                            (int64_t)8 << 20,
                                                            kPrefetchBlocksTriple);
-        for (size_t li = 0; li < m.layers.size(); ++li)
+          for (size_t li = 0; li < m.layers.size(); ++li)
             m.layers[li].hc_ffn.op_pf_down = decl_prefetch(b, m.layers[li].hc_ffn.w_down,
                                                            (int64_t)8 << 20,
                                                            kPrefetchBlocksTriple);
-        for (size_t li = 0; li < m.layers.size(); ++li)
+          for (size_t li = 0; li < m.layers.size(); ++li)
             m.layers[li].hc_ffn.op_pf_up = decl_prefetch(b, m.layers[li].hc_ffn.w_up,
                                                          (int64_t)8 << 20,
                                                          kPrefetchBlocksTriple);
-        for (size_t li = 1; li < m.layers.size(); ++li)
+          for (size_t li = 1; li < m.layers.size(); ++li)
             m.layers[li].hc_mix.op_pf_up = decl_prefetch(b, m.layers[li].hc_mix.w_up,
                                                          (int64_t)8 << 20,
                                                          kPrefetchBlocksTriple);
+        }
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
